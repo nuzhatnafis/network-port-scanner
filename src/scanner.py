@@ -3,148 +3,163 @@
 Network Port Scanner
 Author: Nuzhat Atiqua Nafis
 Description: Multithreaded port scanner with service detection
+Run with no arguments  -> interactive prompts
+Run with flags         -> classic command-line mode
+
+Only scan systems you own or have explicit written permission to test.
 """
 
-import socket
-import threading
 import argparse
 import ipaddress
+import os
+import socket
+import sys
+import threading
 from datetime import datetime
-from queue import Queue
+from queue import Empty, Queue
 
-# Thread-safe results storage
-results = []
-results_lock = threading.Lock()
-queue = Queue()
+from pdf_report import generate_pdf_report
+import prompts
 
-# Common ports and their services
 COMMON_SERVICES = {
-    21: "FTP", 22: "SSH", 23: "Telnet",
-    25: "SMTP", 53: "DNS", 80: "HTTP",
-    110: "POP3", 143: "IMAP", 443: "HTTPS",
-    445: "SMB", 3306: "MySQL", 3389: "RDP",
-    5432: "PostgreSQL", 6379: "Redis", 8080: "HTTP-ALT",
-    8443: "HTTPS-ALT", 27017: "MongoDB"
+    21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 80: "HTTP",
+    110: "POP3", 143: "IMAP", 443: "HTTPS", 445: "SMB", 3306: "MySQL",
+    3389: "RDP", 5432: "PostgreSQL", 6379: "Redis", 8080: "HTTP-ALT",
+    8443: "HTTPS-ALT", 27017: "MongoDB",
 }
+# Services that are risky when exposed -> severity for the PDF report
+RISKY = {23: "High", 21: "Medium", 445: "High", 3389: "High",
+         6379: "High", 27017: "High", 3306: "Medium", 5432: "Medium"}
 
-def scan_port(host, port, timeout=1):
-    """Attempt to connect to a specific port."""
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        result = sock.connect_ex((host, port))
-        sock.close()
 
-        if result == 0:
-            service = COMMON_SERVICES.get(port, "Unknown")
-            # Try to grab banner
-            banner = grab_banner(host, port, timeout)
-            return {
-                "port": port,
-                "status": "open",
-                "service": service,
-                "banner": banner
-            }
-    except socket.error:
-        pass
-    return None
-
-def grab_banner(host, port, timeout=1):
-    """Attempt to grab service banner."""
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        sock.connect((host, port))
-        sock.send(b"HEAD / HTTP/1.0\r\n\r\n")
-        banner = sock.recv(1024).decode("utf-8", errors="ignore").strip()
-        sock.close()
-        return banner[:100] if banner else "N/A"
-    except Exception:
-        return "N/A"
-
-def worker(host, timeout):
-    """Thread worker function."""
-    while not queue.empty():
-        port = queue.get()
-        result = scan_port(host, port, timeout)
-        if result:
-            with results_lock:
-                results.append(result)
-                print(f"  [OPEN] Port {result['port']:5d} | "
-                      f"{result['service']:15s} | {result['banner'][:50]}")
-        queue.task_done()
-
-def validate_ip(host):
-    """Validate IP address or resolve hostname."""
+def resolve_host(host):
     try:
         ipaddress.ip_address(host)
         return host
     except ValueError:
-        try:
-            return socket.gethostbyname(host)
-        except socket.gaierror:
-            raise ValueError(f"Cannot resolve host: {host}")
+        return socket.gethostbyname(host)
 
-def scan(host, port_range, threads=100, timeout=1):
-    """Main scanning function."""
-    ip = validate_ip(host)
-    start_port, end_port = port_range
 
-    print(f"\n{'='*60}")
-    print(f"  Network Port Scanner")
-    print(f"  Target  : {host} ({ip})")
-    print(f"  Ports   : {start_port} - {end_port}")
-    print(f"  Threads : {threads}")
-    print(f"  Started : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"{'='*60}\n")
-
-    # Fill queue with ports
-    for port in range(start_port, end_port + 1):
-        queue.put(port)
-
-    # Launch threads
-    thread_list = []
-    for _ in range(min(threads, end_port - start_port + 1)):
-        t = threading.Thread(target=worker, args=(ip, timeout))
-        t.daemon = True
-        thread_list.append(t)
-        t.start()
-
-    # Wait for completion
-    queue.join()
-
-    # Print summary
-    print(f"\n{'='*60}")
-    print(f"  Scan Complete | {len(results)} open port(s) found")
-    print(f"  Finished : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"{'='*60}\n")
-
-    return sorted(results, key=lambda x: x["port"])
-
-def main():
-    parser = argparse.ArgumentParser(
-        description="Network Port Scanner",
-        epilog="Example: python scanner.py -t 192.168.1.1 -p 1-1000"
-    )
-    parser.add_argument("-t", "--target", required=True,
-                        help="Target IP or hostname")
-    parser.add_argument("-p", "--ports", default="1-1024",
-                        help="Port range (default: 1-1024)")
-    parser.add_argument("--threads", type=int, default=100,
-                        help="Number of threads (default: 100)")
-    parser.add_argument("--timeout", type=float, default=1.0,
-                        help="Connection timeout in seconds")
-
-    args = parser.parse_args()
-
-    # Parse port range
+def grab_banner(host, port, timeout):
     try:
-        start, end = map(int, args.ports.split("-"))
-    except ValueError:
-        print("Error: Port range must be in format START-END (e.g., 1-1024)")
+        with socket.create_connection((host, port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            if port in (80, 8080, 8443, 443):
+                s.send(b"HEAD / HTTP/1.0\r\n\r\n")
+            data = s.recv(1024).decode("utf-8", errors="ignore").strip()
+            return data.splitlines()[0][:80] if data else "N/A"
+    except Exception:
+        return "N/A"
+
+
+def scan(host, start, end, threads=100, timeout=1.0, quiet=False):
+    ip = resolve_host(host)
+    queue, results, lock = Queue(), [], threading.Lock()
+    for p in range(start, end + 1):
+        queue.put(p)
+
+    def worker():
+        while True:
+            try:
+                port = queue.get_nowait()
+            except Empty:
+                return
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(timeout)
+            try:
+                if s.connect_ex((ip, port)) == 0:
+                    row = {"port": port, "service": COMMON_SERVICES.get(port, "Unknown"),
+                           "banner": grab_banner(ip, port, timeout)}
+                    with lock:
+                        results.append(row)
+                        if not quiet:
+                            print(f"  [OPEN] {port:5d} | {row['service']:12s} | {row['banner'][:50]}")
+            finally:
+                s.close()
+
+    pool = [threading.Thread(target=worker, daemon=True)
+            for _ in range(min(threads, end - start + 1))]
+    for t in pool:
+        t.start()
+    for t in pool:
+        t.join()
+    return ip, sorted(results, key=lambda r: r["port"])
+
+
+def save_pdf(host, ip, start, end, results, save_path):
+    findings = [{
+        "type": f"Open port {r['port']} ({r['service']})",
+        "severity": RISKY.get(r["port"], "Info"),
+        "detail": f"Banner: {r['banner']}",
+        "url": f"{ip}:{r['port']}",
+    } for r in results]
+    generate_pdf_report({
+        "tool_name": "Network Port Scanner",
+        "target": f"{host} ({ip})",
+        "scan_date": datetime.now().isoformat(),
+        "extra_meta": [("Port Range:", f"{start}-{end}")],
+        "findings": findings,
+    }, save_path, "Port Scan Report")
+    print(f"\n  PDF saved to: {os.path.abspath(save_path)}\n")
+
+
+def validate_host(value):
+    try:
+        resolve_host(value)
+    except (socket.gaierror, UnicodeError):
+        return f"Cannot resolve host: {value}"
+    return None
+
+
+# -------------------------- INTERACTIVE MODE --------------------------
+def interactive_mode():
+    prompts.banner("Network Port Scanner  (interactive mode)")
+    host = prompts.ask_text("Target IP or hostname", validator=validate_host)
+    if not prompts.confirm_authorization(host):
+        print("\n  Scan cancelled - only test systems you are authorized to test.\n")
         return
 
-    scan(args.target, (start, end), args.threads, args.timeout)
+    rng = prompts.ask_text("Port range", default="1-1024",
+                           validator=prompts.validate_port_range)
+    start, end = map(int, rng.split("-"))
+    threads = prompts.ask_int("Number of threads", 100, 1, 500)
+    timeout = float(prompts.ask_int("Timeout per port in seconds", 1, 1, 10))
+
+    print(f"\n  Scanning {host} ports {start}-{end} ...\n")
+    ip, results = scan(host, start, end, threads, timeout)
+    print(f"\n  Scan complete: {len(results)} open port(s) found\n")
+
+    if prompts.ask_yes_no("Save a PDF report?", default=True):
+        name = f"portscan_{datetime.now():%Y%m%d_%H%M%S}.pdf"
+        save_pdf(host, ip, start, end, results, prompts.ask_save_path(name))
+
+
+# --------------------------- COMMAND-LINE MODE ------------------------
+def cli_mode(argv):
+    ap = argparse.ArgumentParser(description="Network Port Scanner")
+    ap.add_argument("-t", "--target", required=True)
+    ap.add_argument("-p", "--ports", default="1-1024")
+    ap.add_argument("--threads", type=int, default=100)
+    ap.add_argument("--timeout", type=float, default=1.0)
+    ap.add_argument("--pdf", metavar="PATH")
+    args = ap.parse_args(argv)
+
+    err = prompts.validate_port_range(args.ports) or validate_host(args.target)
+    if err:
+        ap.error(err)
+    start, end = map(int, args.ports.split("-"))
+    ip, results = scan(args.target, start, end, args.threads, args.timeout)
+    print(f"\n  Scan complete: {len(results)} open port(s) found\n")
+    if args.pdf:
+        save_pdf(args.target, ip, start, end, results, args.pdf)
+
+
+def main():
+    if len(sys.argv) == 1:
+        interactive_mode()
+    else:
+        cli_mode(sys.argv[1:])
+
 
 if __name__ == "__main__":
     main()
